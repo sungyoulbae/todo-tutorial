@@ -1,7 +1,7 @@
 "use client"
 
-import { useRef, useState, useSyncExternalStore } from "react"
-import { Trash2Icon } from "lucide-react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { PencilIcon, Trash2Icon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -18,14 +18,59 @@ const FILTERS: { value: Filter; label: string }[] = [
   { value: "completed", label: "완료" },
 ]
 
+// 지운 뒤 "되돌리기"를 보여 주는 시간
+const UNDO_MS = 6000
+
 // localStorage 지원 여부는 바뀌지 않으므로 구독할 이벤트가 없다
 const subscribeNothing = () => () => {}
 
+// 필터는 URL의 ?filter= 에 둔다. 새로고침하거나 주소를 공유해도 같은 화면이 보인다
+const filterListeners = new Set<() => void>()
+
+function isFilter(value: string | null): value is Filter {
+  return FILTERS.some((f) => f.value === value)
+}
+
+function readFilter(): Filter {
+  const value = new URLSearchParams(window.location.search).get("filter")
+  return isFilter(value) ? value : "all"
+}
+
+function writeFilter(filter: Filter) {
+  const url = new URL(window.location.href)
+  if (filter === "all") url.searchParams.delete("filter")
+  else url.searchParams.set("filter", filter)
+  // 필터를 바꿀 때마다 뒤로 가기 기록이 쌓이지 않도록 replaceState를 쓴다
+  window.history.replaceState(window.history.state, "", url)
+  filterListeners.forEach((listener) => listener())
+}
+
+function subscribeFilter(listener: () => void) {
+  filterListeners.add(listener)
+  window.addEventListener("popstate", listener)
+  return () => {
+    filterListeners.delete(listener)
+    window.removeEventListener("popstate", listener)
+  }
+}
+
+type Undo = { message: string; snapshot: Todo[] }
+
 export function TodoApp() {
-  const { todos, addTodo, toggleTodo, deleteTodo, editTodo, clearCompleted } =
-    useTodos()
+  const {
+    todos,
+    addTodo,
+    toggleTodo,
+    deleteTodo,
+    editTodo,
+    clearCompleted,
+    restoreTodos,
+  } = useTodos()
   const [draft, setDraft] = useState("")
-  const [filter, setFilter] = useState<Filter>("all")
+  // 서버는 URL을 알 수 없으므로 "전체"로 그리고, hydration 뒤 실제 값으로 바꾼다
+  const filter = useSyncExternalStore(subscribeFilter, readFilter, () => "all")
+  const [undo, setUndo] = useState<Undo | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
 
   const completedCount = todos.filter((todo) => todo.completed).length
 
@@ -37,6 +82,20 @@ export function TodoApp() {
         : todo.completed
   )
 
+  // 마우스를 쓰는 기기에서만 입력칸에 바로 포커스한다 (모바일은 키보드가 갑자기 뜨지 않게)
+  useEffect(() => {
+    if (window.matchMedia?.("(pointer: fine)").matches) {
+      inputRef.current?.focus()
+    }
+  }, [])
+
+  // 되돌리기 안내는 잠시 뒤 사라진다
+  useEffect(() => {
+    if (!undo) return
+    const timer = window.setTimeout(() => setUndo(null), UNDO_MS)
+    return () => window.clearTimeout(timer)
+  }, [undo])
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     // 한글 조합 중 Enter는 무시 (중복 추가 방지)
     if (e.key !== "Enter" || e.nativeEvent.isComposing) return
@@ -44,8 +103,32 @@ export function TodoApp() {
     if (!text) return
     addTodo(text)
     setDraft("")
+    // 지운 뒤에 목록이 바뀌면 이전 목록으로 되돌리면 안 되므로 안내를 닫는다
+    setUndo(null)
     // 새 항목이 필터에 가려지지 않도록 전체 보기로 돌아간다
-    setFilter("all")
+    writeFilter("all")
+  }
+
+  const handleDelete = (todo: Todo) => {
+    setUndo({
+      message: `“${todo.text}” 항목을 지웠습니다`,
+      snapshot: todos,
+    })
+    deleteTodo(todo.id)
+  }
+
+  const handleClearCompleted = () => {
+    setUndo({
+      message: `완료한 일 ${completedCount}개를 지웠습니다`,
+      snapshot: todos,
+    })
+    clearCompleted()
+  }
+
+  const handleUndo = () => {
+    if (!undo) return
+    restoreTodos(undo.snapshot)
+    setUndo(null)
   }
 
   const canSave = useSyncExternalStore(
@@ -58,20 +141,23 @@ export function TodoApp() {
 
   return (
     <div className="flex flex-col gap-4">
-      <p className="text-xs text-muted-foreground">
+      <p aria-live="polite" className="text-xs text-muted-foreground">
         {canSave
           ? "할 일은 이 브라우저에 저장됩니다"
           : "이 브라우저에서는 할 일이 저장되지 않습니다"}
       </p>
       <Input
+        ref={inputRef}
+        name="new-todo"
+        autoComplete="off"
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="할 일을 입력하고 Enter"
+        placeholder="예: 우유 사기…"
         aria-label="새 할 일"
-        autoFocus
+        enterKeyHint="done"
       />
-      <Tabs value={filter} onValueChange={(v) => setFilter(v as Filter)}>
+      <Tabs value={filter} onValueChange={(v) => writeFilter(v as Filter)}>
         <TabsList aria-label="필터">
           {FILTERS.map(({ value, label }) => (
             <TabsTrigger key={value} value={value}>
@@ -92,25 +178,50 @@ export function TodoApp() {
             <TodoItem
               key={todo.id}
               todo={todo}
-              onToggle={() => toggleTodo(todo.id)}
-              onDelete={() => deleteTodo(todo.id)}
-              onEdit={(text) => editTodo(todo.id, text)}
+              onToggle={() => {
+                setUndo(null)
+                toggleTodo(todo.id)
+              }}
+              onDelete={() => handleDelete(todo)}
+              onEdit={(text) => {
+                setUndo(null)
+                editTodo(todo.id, text)
+              }}
             />
           ))}
         </ul>
       )}
-      {completedCount > 0 && (
-        <div className="flex justify-end">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={clearCompleted}
-            className="text-muted-foreground hover:text-destructive"
-          >
-            완료한 일 지우기 ({completedCount})
+      {/* 안내 문구 영역은 항상 두어야 화면 읽기 프로그램이 바뀐 내용을 읽어 준다 */}
+      <div
+        className={cn(
+          "flex min-h-9 items-center justify-end gap-3",
+          !undo && completedCount === 0 && "sr-only"
+        )}
+      >
+        <p
+          role="status"
+          aria-live="polite"
+          className="mr-auto min-w-0 truncate text-sm text-muted-foreground"
+        >
+          {undo?.message}
+        </p>
+        {undo ? (
+          <Button variant="outline" size="sm" onClick={handleUndo}>
+            되돌리기
           </Button>
-        </div>
-      )}
+        ) : (
+          completedCount > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleClearCompleted}
+              className="text-muted-foreground hover:text-destructive"
+            >
+              완료한 일 지우기 ({completedCount})
+            </Button>
+          )
+        )}
+      </div>
     </div>
   )
 }
@@ -165,11 +276,14 @@ function TodoItem({
       />
       {editing ? (
         <Input
+          name="edit-todo"
+          autoComplete="off"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={handleKeyDown}
           onBlur={commit}
           aria-label="할 일 수정"
+          // 사용자가 직접 수정을 시작했을 때만 열리므로 바로 포커스한다
           autoFocus
           className="h-8 flex-1"
         />
@@ -177,12 +291,23 @@ function TodoItem({
         <span
           onDoubleClick={startEdit}
           className={cn(
-            "flex-1 cursor-text py-2 text-sm break-all select-none",
+            "min-w-0 flex-1 cursor-text py-2 text-sm break-all select-none",
             todo.completed && "text-muted-foreground line-through"
           )}
         >
           {todo.text}
         </span>
+      )}
+      {!editing && (
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={startEdit}
+          aria-label={`${todo.text} 수정`}
+          className="text-muted-foreground"
+        >
+          <PencilIcon aria-hidden="true" />
+        </Button>
       )}
       <Button
         variant="ghost"
@@ -191,7 +316,7 @@ function TodoItem({
         aria-label={`${todo.text} 삭제`}
         className="text-muted-foreground hover:text-destructive"
       >
-        <Trash2Icon />
+        <Trash2Icon aria-hidden="true" />
       </Button>
     </li>
   )
