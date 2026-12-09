@@ -86,5 +86,19 @@ export function useTodos() {
     [update]
   )
 
-  return { todos, addTodo, toggleTodo, deleteTodo, editTodo, clearCompleted }
+  // 지우기 전 목록으로 되돌릴 때 쓴다
+  const restoreTodos = useCallback(
+    (snapshot: Todo[]) => update(() => snapshot),
+    [update]
+  )
+
+  return {
+    todos,
+    addTodo,
+    toggleTodo,
+    deleteTodo,
+    editTodo,
+    clearCompleted,
+    restoreTodos,
+  }
 }
